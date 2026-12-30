@@ -1,0 +1,344 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""M3U8DL İndirici — N_m3u8DL-RE için tek pencereli, sade GTK4 arayüzü.
+
+Arka planda m3u8dl-handler kullanır: güvenli ayrıştırma, flock kuyruğu,
+otomatik 429 kurtarma, geçici klasör koruması ve dosya raporu aynen korunur.
+"""
+
+import base64
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+from pathlib import Path
+
+APP_VERSION = "1.0.0"
+ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07]*(?:\x07|\x1b\\)")
+
+
+def find_handler() -> str:
+    env_val = os.environ.get("M3U8DL_HANDLER")
+    if env_val and os.path.isfile(env_val):
+        return env_val
+    sibling = Path(__file__).resolve().with_name("m3u8dl-handler")
+    if sibling.is_file() and os.access(sibling, os.X_OK):
+        return str(sibling)
+    found = shutil.which("m3u8dl-handler")
+    if found:
+        return found
+    return str(sibling)
+
+
+HANDLER = find_handler()
+
+
+def check_environment() -> int:
+    print(f"m3u8dl-gui {APP_VERSION}")
+    print(f"handler: {HANDLER} ({'var' if os.path.isfile(HANDLER) and os.access(HANDLER, os.X_OK) else 'YOK/çalıştırılamaz'})")
+    try:
+        import gi
+        gi.require_version("Gtk", "4.0")
+        from gi.repository import Gtk
+        print(f"GTK: {Gtk.get_major_version()}.{Gtk.get_minor_version()}.{Gtk.get_micro_version()}")
+    except Exception as exc:
+        print(f"GTK4: YOK ({exc})")
+        return 1
+    return 0 if os.path.isfile(HANDLER) and os.access(HANDLER, os.X_OK) else 1
+
+
+def main() -> int:
+    if "--check" in sys.argv:
+        return check_environment()
+    if "--version" in sys.argv:
+        print(f"m3u8dl-gui {APP_VERSION}")
+        return 0
+    if "--help" in sys.argv or "-h" in sys.argv:
+        print("Kullanım: m3u8dl-gui [m3u8dl://... | https://...]")
+        print("  --check    Ortamı ve bağımlılıkları kontrol et")
+        print("  --version  Sürümü göster")
+        return 0
+
+    initial_uri = next(
+        (a for a in sys.argv[1:] if re.match(r"^(?:m3u8dl(?:re)?|https?)://", a, re.IGNORECASE)),
+        None,
+    )
+
+    try:
+        import gi
+        gi.require_version("Gtk", "4.0")
+        gi.require_version("Gdk", "4.0")
+        from gi.repository import Gdk, Gio, GLib, Gtk
+    except Exception as exc:
+        sys.stderr.write(
+            "GTK4 bulunamadı. Debian/Ubuntu: sudo apt install python3-gi gir1.2-gtk-4.0\n"
+            f"Hata: {exc}\n"
+        )
+        return 1
+
+    class MainWindow(Gtk.ApplicationWindow):
+        def __init__(self, app):
+            super().__init__(application=app, title="M3U8DL İndirici")
+            self.set_default_size(760, 520)
+            self.set_size_request(520, 360)
+            self.proc = None
+            self.reader_thread = None
+            self.cancelled = False
+            self.last_saved = None
+            self.last_size = None
+            self.last_dir = os.environ.get("M3U8DL_SAVE_DIR") or str(
+                Path.home() / "İndirilenler" / "m3u8dl"
+            )
+            self.log_lines = []
+
+            header = Gtk.HeaderBar()
+            header.set_title_widget(Gtk.Label(label="M3U8DL İndirici"))
+            self.set_titlebar(header)
+
+            outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+            outer.set_margin_top(14)
+            outer.set_margin_bottom(14)
+            outer.set_margin_start(16)
+            outer.set_margin_end(16)
+            self.set_child(outer)
+
+            title = Gtk.Label(label="Video bağlantısı")
+            title.set_xalign(0.0)
+            title.add_css_class("title-4")
+            outer.append(title)
+
+            hint = Gtk.Label(
+                label="Cat-Catch'teki m3u8dl:// bağlantısını yapıştırın veya doğrudan m3u8/mp4 adresini girin."
+            )
+            hint.set_xalign(0.0)
+            hint.set_wrap(True)
+            hint.add_css_class("dim-label")
+            outer.append(hint)
+
+            row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            outer.append(row)
+
+            self.entry = Gtk.Entry()
+            self.entry.set_hexpand(True)
+            self.entry.set_placeholder_text("m3u8dl://... veya https://...")
+            self.entry.connect("activate", lambda *_: self.start_download())
+            row.append(self.entry)
+
+            self.paste_btn = Gtk.Button(label="Panodan Yapıştır")
+            self.paste_btn.connect("clicked", self.on_paste)
+            row.append(self.paste_btn)
+
+            actions = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            outer.append(actions)
+
+            self.download_btn = Gtk.Button(label="İndir")
+            self.download_btn.add_css_class("suggested-action")
+            self.download_btn.connect("clicked", lambda *_: self.start_download())
+            actions.append(self.download_btn)
+
+            self.cancel_btn = Gtk.Button(label="İptal")
+            self.cancel_btn.add_css_class("destructive-action")
+            self.cancel_btn.set_sensitive(False)
+            self.cancel_btn.connect("clicked", lambda *_: self.cancel_download())
+            actions.append(self.cancel_btn)
+
+            self.open_btn = Gtk.Button(label="Klasörü Aç")
+            self.open_btn.set_sensitive(False)
+            self.open_btn.connect("clicked", lambda *_: self.open_folder())
+            actions.append(self.open_btn)
+
+            self.status = Gtk.Label(label="Hazır.")
+            self.status.set_xalign(0.0)
+            self.status.set_wrap(True)
+            self.status.set_selectable(True)
+            outer.append(self.status)
+
+            scroller = Gtk.ScrolledWindow()
+            scroller.set_vexpand(True)
+            scroller.set_hexpand(True)
+            scroller.set_child(self.text_view())
+            outer.append(scroller)
+
+            self.connect("close-request", self.on_close)
+
+            if initial_uri:
+                self.entry.set_text(initial_uri)
+                GLib.timeout_add(350, self._autostart)
+
+        def text_view(self):
+            self.buffer = Gtk.TextBuffer()
+            self.view = Gtk.TextView(buffer=self.buffer)
+            self.view.set_editable(False)
+            self.view.set_cursor_visible(False)
+            self.view.set_monospace(True)
+            self.view.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
+            self.view.set_left_margin(10)
+            self.view.set_right_margin(10)
+            self.view.set_top_margin(10)
+            self.view.set_bottom_margin(10)
+            return self.view
+
+        def _autostart(self):
+            if self.entry.get_text().strip():
+                self.start_download()
+            return False
+
+        def on_paste(self, *_):
+            display = Gdk.Display.get_default()
+            if display is None:
+                return
+            clipboard = display.get_clipboard()
+            clipboard.read_text_async(None, self._on_clipboard_text)
+
+        def _on_clipboard_text(self, clipboard, result):
+            try:
+                text = clipboard.read_text_finish(result)
+            except Exception:
+                return
+            if text:
+                self.entry.set_text(text.strip())
+                self.entry.set_position(-1)
+
+        def append_log(self, line: str):
+            self.log_lines.append(line)
+            end = self.buffer.get_end_iter()
+            prefix = "" if not self.log_lines[:-1] else "\n"
+            self.buffer.insert(end, prefix + line)
+            end = self.buffer.get_end_iter()
+            self.view.scroll_to_iter(end, 0.0, False, 0.0, 0.0)
+
+            m = re.match(r"^\s*Kayıt klasörü\s*:\s*(\S.*)$", line)
+            if m:
+                self.last_dir = m.group(1).strip()
+            m = re.match(r"^\s*-\s+(.+?)\s+\(([^()]*)\)\s*$", line)
+            if m and os.path.exists(m.group(1).strip()):
+                self.last_saved = m.group(1).strip()
+                self.last_size = m.group(2).strip()
+                self.last_dir = os.path.dirname(self.last_saved)
+
+        def set_status(self, text: str):
+            self.status.set_text(text)
+
+        def start_download(self):
+            if self.proc and self.proc.poll() is None:
+                return
+            uri = self.entry.get_text().strip()
+            if not uri:
+                self.set_status("Lütfen bir bağlantı girin.")
+                return
+            if not os.path.isfile(HANDLER) or not os.access(HANDLER, os.X_OK):
+                self.set_status(f"HATA: m3u8dl-handler bulunamadı: {HANDLER}")
+                return
+
+            self.cancelled = False
+            self.last_saved = None
+            self.last_size = None
+            self.buffer.set_text("")
+            self.log_lines = []
+            self.download_btn.set_sensitive(False)
+            self.paste_btn.set_sensitive(False)
+            self.cancel_btn.set_sensitive(True)
+            self.open_btn.set_sensitive(False)
+            self.set_status("İndirme hazırlanıyor...")
+
+            payload_b64 = base64.urlsafe_b64encode(uri.encode("utf-8")).decode("ascii")
+            cmd = [HANDLER, "--in-terminal", "--payload-b64", payload_b64]
+            try:
+                self.proc = subprocess.Popen(
+                    cmd,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    bufsize=1,
+                    start_new_session=True,
+                )
+            except OSError as exc:
+                self.set_status(f"HATA: işlem başlatılamadı: {exc}")
+                self._reset_buttons()
+                return
+
+            self.reader_thread = threading.Thread(target=self._read_process, daemon=True)
+            self.reader_thread.start()
+
+        def _read_process(self):
+            proc = self.proc
+            assert proc is not None and proc.stdout is not None
+            for raw in proc.stdout:
+                clean = ANSI_RE.sub("", raw).replace("\r", "").rstrip("\n")
+                if clean.strip():
+                    GLib.idle_add(self.append_log, clean)
+            rc = proc.wait()
+            GLib.idle_add(self._finish, rc)
+
+        def _finish(self, rc: int):
+            self._reset_buttons()
+            if self.cancelled:
+                self.set_status("İptal edildi. Geçici veriler korundu; aynı bağlantıyla devam edebilirsiniz.")
+                return
+            if rc == 0:
+                if self.last_saved:
+                    self.set_status(f"Tamamlandı: {self.last_saved} ({self.last_size})")
+                else:
+                    self.set_status("Tamamlandı. Dosya kayıt klasörüne kaydedildi.")
+                self.open_btn.set_sensitive(True)
+            else:
+                self.set_status(f"İndirme başarısız oldu (çıkış kodu {rc}). Ayrıntılar yukarıda.")
+            return False
+
+        def _reset_buttons(self):
+            self.download_btn.set_sensitive(True)
+            self.paste_btn.set_sensitive(True)
+            self.cancel_btn.set_sensitive(False)
+
+        def cancel_download(self):
+            if self.proc and self.proc.poll() is None:
+                self.cancelled = True
+                try:
+                    os.killpg(self.proc.pid, signal.SIGTERM)
+                except OSError:
+                    try:
+                        self.proc.terminate()
+                    except OSError:
+                        pass
+                self.set_status("İptal ediliyor...")
+
+        def open_folder(self):
+            folder = self.last_dir if os.path.isdir(self.last_dir) else str(Path.home())
+            try:
+                subprocess.Popen(["xdg-open", folder], start_new_session=True)
+            except OSError as exc:
+                self.set_status(f"Klasör açılamadı: {exc}")
+
+        def on_close(self, *_):
+            if self.proc and self.proc.poll() is None:
+                try:
+                    os.killpg(self.proc.pid, signal.SIGTERM)
+                except OSError:
+                    pass
+            return False
+
+    class App(Gtk.Application):
+        def __init__(self):
+            super().__init__(
+                application_id="io.github.rasfergard936.m3u8dlgui",
+                flags=Gio.ApplicationFlags.NON_UNIQUE,
+            )
+
+        def do_activate(self):
+            win = self.props.active_window
+            if win is None:
+                win = MainWindow(self)
+            win.present()
+
+    app = App()
+    return app.run([sys.argv[0]])
+
+
+if __name__ == "__main__":
+    sys.exit(main())

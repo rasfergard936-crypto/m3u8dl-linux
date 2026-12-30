@@ -1,0 +1,648 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""Cat-Catch (m3u8dl:// / m3u8dlre://) -> N_m3u8DL-RE Linux protocol handler.
+
+Guvenli arguman ayristirma (shlex, eval yok), flock tabanli indirme kuyrugu,
+per-download gecici klasor yonetimi, otomatik 429 kurtarma ve masaustu entegrasyonu.
+"""
+
+import base64
+import fcntl
+import hashlib
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import time
+import urllib.parse
+from datetime import datetime
+
+# ============================================================================
+# YAPILANDIRMA BLOGU (tek yerden degistirilebilir)
+# ============================================================================
+HOME = os.path.expanduser("~")
+
+def _detect_binary(env_name: str, binary_name: str, candidates: list[str]) -> str:
+    env_val = os.environ.get(env_name)
+    if env_val:
+        return env_val
+    found = shutil.which(binary_name)
+    if found:
+        return found
+    for cand in candidates:
+        if os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    return candidates[0] if candidates else binary_name
+
+NM3U8DL_BIN = _detect_binary(
+    "M3U8DL_BIN",
+    "N_m3u8DL-RE",
+    [
+        os.path.join(HOME, ".local/share/damla/bin/N_m3u8DL-RE"),
+        os.path.join(HOME, ".local/bin/N_m3u8DL-RE"),
+        "/usr/local/bin/N_m3u8DL-RE",
+        "/usr/bin/N_m3u8DL-RE",
+    ],
+)
+FFMPEG_BIN = _detect_binary(
+    "M3U8DL_FFMPEG_BIN",
+    "ffmpeg",
+    [
+        os.path.join(HOME, ".local/share/damla/bin/ffmpeg"),
+        os.path.join(HOME, ".local/bin/ffmpeg"),
+        "/usr/bin/ffmpeg",
+        "/usr/local/bin/ffmpeg",
+    ],
+)
+
+def _detect_download_dir() -> str:
+    """Türkçe İndirilenler, XDG veya Downloads klasörünü otomatik seçer."""
+    user_dirs = os.path.join(HOME, ".config", "user-dirs.dirs")
+    xdg_dl = None
+    try:
+        if os.path.isfile(user_dirs):
+            with open(user_dirs, encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    m = re.match(r'^XDG_DOWNLOAD_DIR="?([^"\n]+)"?', line.strip())
+                    if m:
+                        xdg_dl = m.group(1).replace("$HOME", HOME)
+                        break
+    except OSError:
+        pass
+    candidates = [
+        xdg_dl,
+        os.path.join(HOME, "İndirilenler"),
+        os.path.join(HOME, "Downloads"),
+        HOME,
+    ]
+    for base in candidates:
+        if base and os.path.isdir(base):
+            return os.path.join(base, "m3u8dl")
+    return os.path.join(HOME, "İndirilenler", "m3u8dl")
+
+
+DEFAULT_SAVE_DIR = _detect_download_dir()
+TMP_ROOT = os.path.join(HOME, ".cache", "m3u8dl-tmp")
+LOCK_FILE = os.environ.get("M3U8DL_LOCK_FILE", os.path.join(HOME, ".cache", "m3u8dl-handler.lock"))
+LOG_FILE = os.path.join(HOME, ".cache", "m3u8dl-handler.log")
+SAVE_PATTERN = "<SaveName>_<MediaType>_<GroupId>_<Language>_<Id>"
+DEFAULT_UA = (
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36"
+)
+DEFAULT_THREADS = "2"
+DEFAULT_RETRY_COUNT = "8"
+RETRY_THREADS = "1"
+RETRY_COUNT_429 = "15"
+RETRY_WAIT_SECONDS = int(os.environ.get("M3U8DL_RETRY_WAIT", "20"))
+MAX_RECOVERY_ATTEMPTS = 5
+# ============================================================================
+
+
+def log_line(msg: str) -> None:
+    try:
+        os.makedirs(os.path.dirname(LOG_FILE), exist_ok=True)
+        ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        with open(LOG_FILE, "a", encoding="utf-8") as fh:
+            fh.write(f"[{ts}] {msg}\n")
+    except OSError:
+        pass
+
+
+def pause_for_user(message: str = "\nKapatmak icin [Enter] tusuna basin...") -> None:
+    """Hata/bitis sonrasi terminalin kapanmasini engelle (gercek terminalde)."""
+    try:
+        if sys.stdin.isatty():
+            input(message)
+    except (EOFError, KeyboardInterrupt):
+        pass
+
+
+def redact_args(args: list[str]) -> list[str]:
+    out: list[str] = []
+    redact_next = False
+    for a in args:
+        if redact_next:
+            low = a.lower()
+            if low.startswith(("cookie:", "authorization:", "x-api-key:")):
+                key = a.split(":", 1)[0]
+                out.append(f"{key}: <REDACTED>")
+            else:
+                out.append(a)
+            redact_next = False
+        else:
+            out.append(a)
+            if a in ("-H", "--header"):
+                redact_next = True
+    return out
+
+
+def strip_scheme(uri: str) -> str:
+    s = uri.strip()
+    m = re.match(r"^(?:m3u8dlre|m3u8dl):(?://)?", s, flags=re.IGNORECASE)
+    if m:
+        s = s[m.end():]
+    return s
+
+
+def maybe_decode_base64(payload: str) -> str:
+    """UTF-8 Base64 (standart veya URL-safe) verisini guvenle cozer."""
+    stripped = payload.strip().rstrip("/")
+    if not stripped or any(ch.isspace() for ch in stripped):
+        return payload
+    if not re.fullmatch(r"[A-Za-z0-9+/=_-]+", stripped):
+        return payload
+    padded = stripped + "=" * ((4 - len(stripped) % 4) % 4)
+    decoders = [base64.urlsafe_b64decode]
+    if "-" not in stripped and "_" not in stripped:
+        decoders.insert(0, lambda data: base64.b64decode(data, validate=True))
+    for decoder in decoders:
+        try:
+            raw = decoder(padded)
+            text = raw.decode("utf-8").strip()
+            if not text:
+                continue
+            # Base64 cozumu anlamli bir komut/URL gibi gorunuyorsa kullan.
+            if text.startswith(('"', "'", "http://", "https://", "-")) or "http" in text.lower():
+                return text
+        except Exception:
+            continue
+    return payload
+
+
+def sanitize_filename(name: str) -> str:
+    """Turkce karakterleri korur; yalnizca dosya sistemine zararli karakterleri temizler."""
+    cleaned = re.sub(r'[/\\:*?"<>|\x00-\x1f]+', "_", name).strip(" .")
+    if not cleaned:
+        cleaned = f"video_{int(time.time())}"
+    return cleaned[:140]
+
+
+def normalize_win_path_tokens(arg_text: str) -> str:
+    # Cat-Catch varsayilani Windows %USERPROFILE%\\Downloads\\m3u8dl; POSIX'e cevir.
+    return re.sub(
+        r"%USERPROFILE%[\\/]+Downloads(?:[\\/]+m3u8dl)?",
+        DEFAULT_SAVE_DIR,
+        arg_text,
+        flags=re.IGNORECASE,
+    )
+
+
+def _split_equal_options(tokens: list[str]) -> list[str]:
+    """--opt=value formunu N_m3u8DL-RE icin --opt value formuna normalize et."""
+    value_opts = {
+        "--save-dir", "--tmp-dir", "--save-name", "--thread-count",
+        "--download-retry-count", "--ffmpeg-binary-path", "--save-pattern",
+        "--mux-after-done", "--header",
+    }
+    out: list[str] = []
+    for tok in tokens:
+        if tok.startswith("--") and "=" in tok:
+            opt, val = tok.split("=", 1)
+            if opt in value_opts:
+                out.extend([opt, val])
+                continue
+        out.append(tok)
+    return out
+
+
+def parse_uri_to_args(uri: str, prepare: bool = True) -> tuple[list[str], str, str, str]:
+    """URI'yi guvenli bicimde N_m3u8DL-RE argumanlarina cevirir (eval KULLANILMAZ).
+
+    Donus: (args, save_dir, save_name, managed_tmp_dir)
+    """
+    payload = strip_scheme(uri)
+    payload = payload.rstrip("/")
+    payload = urllib.parse.unquote(payload)
+    payload = payload.rstrip("/")
+    payload = maybe_decode_base64(payload)
+    payload = normalize_win_path_tokens(payload).strip()
+
+    if not payload:
+        raise ValueError("Bos m3u8dl baglantisi alindi.")
+
+    try:
+        tokens = shlex.split(payload, posix=True)
+    except ValueError:
+        # Eslesmemis tirnak varsa guvenli sekilde kapatmayi dene (tirnak bozmadan).
+        if payload.count('"') % 2 == 1:
+            tokens = shlex.split(payload + '"', posix=True)
+        elif payload.count("'") % 2 == 1:
+            tokens = shlex.split(payload + "'", posix=True)
+        else:
+            raise
+
+    tokens = _split_equal_options(tokens)
+
+    cleaned: list[str] = []
+    has_save_dir = has_tmp_dir = has_ffmpeg = has_save_pattern = False
+    has_mux = has_thread = has_retry = has_disable_update = False
+    has_origin = has_ua = False
+    referer_val = None
+    save_dir = DEFAULT_SAVE_DIR
+    save_name = ""
+    tmp_base = TMP_ROOT
+
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        low = tok.lower()
+
+        if tok in ("--save-dir", "--tmp-dir", "--save-name", "-H", "--header") and i + 1 < len(tokens):
+            val = tokens[i + 1]
+            if tok == "--save-dir":
+                has_save_dir = True
+                if "%userprofile%" in val.lower() or "\\" in val:
+                    val = DEFAULT_SAVE_DIR
+                val = os.path.expanduser(val)
+                if prepare:
+                    os.makedirs(val, exist_ok=True)
+                save_dir = val
+                cleaned.extend([tok, val])
+            elif tok == "--tmp-dir":
+                has_tmp_dir = True
+                cand = os.path.expanduser(val)
+                if "%userprofile%" in cand.lower() or "\\" in cand:
+                    cand = TMP_ROOT
+                tmp_base = cand
+                # Kullanici --tmp-dir verse bile alt klasor yonetimi bizde; guvenli temizlik icin eklemiyoruz.
+            elif tok == "--save-name":
+                save_name = sanitize_filename(val)
+                cleaned.extend([tok, save_name])
+            elif tok in ("-H", "--header"):
+                hlow = val.lower().strip()
+                if hlow.startswith("referer:"):
+                    referer_val = val.split(":", 1)[1].strip()
+                elif hlow.startswith("origin:"):
+                    has_origin = True
+                elif hlow.startswith("user-agent:"):
+                    has_ua = True
+                cleaned.extend([tok, val])
+            i += 2
+            continue
+
+        if low == "--ffmpeg-binary-path":
+            has_ffmpeg = True
+        elif low == "--save-pattern":
+            has_save_pattern = True
+        elif tok in ("-M", "--mux-after-done"):
+            has_mux = True
+        elif low == "--thread-count":
+            has_thread = True
+        elif low == "--download-retry-count":
+            has_retry = True
+        elif low == "--disable-update-check":
+            has_disable_update = True
+
+        cleaned.append(tok)
+        i += 1
+
+    # Referer'dan Origin turet (CDN'ler icin gerekli)
+    if referer_val and not has_origin:
+        parsed_ref = urllib.parse.urlsplit(referer_val)
+        if parsed_ref.scheme in ("http", "https") and parsed_ref.netloc:
+            cleaned.extend(["-H", f"Origin: {parsed_ref.scheme}://{parsed_ref.netloc}"])
+
+    if not has_ua:
+        cleaned.extend(["-H", f"User-Agent: {DEFAULT_UA}"])
+
+    if not has_save_dir:
+        if prepare:
+            os.makedirs(save_dir, exist_ok=True)
+        cleaned.extend(["--save-dir", save_dir])
+
+    # Her indirme icin benzersiz (ayni URL icin tekrar kullanilabilir) gecici klasor.
+    # Boylece basarisiz/429 kesintisinde veri korunur, basarili bitiste sadece bu klasor silinir.
+    url_match = next((t for t in tokens if re.match(r"^https?://", t, re.IGNORECASE)), payload)
+    key = hashlib.sha1((url_match + "|" + save_name).encode("utf-8")).hexdigest()[:16]
+    managed_tmp = os.path.join(tmp_base, f"dl-{key}")
+    if prepare:
+        os.makedirs(managed_tmp, exist_ok=True)
+    cleaned.extend(["--tmp-dir", managed_tmp])
+
+    if not has_ffmpeg and os.path.isfile(FFMPEG_BIN):
+        cleaned.extend(["--ffmpeg-binary-path", FFMPEG_BIN])
+
+    if not has_save_pattern:
+        cleaned.extend(["--save-pattern", SAVE_PATTERN])
+
+    if not has_mux:
+        cleaned.extend(["-M", "format=mp4:muxer=ffmpeg"])
+
+    if not has_thread:
+        cleaned.extend(["--thread-count", DEFAULT_THREADS])
+
+    if not has_retry:
+        cleaned.extend(["--download-retry-count", DEFAULT_RETRY_COUNT])
+
+    if not has_disable_update:
+        cleaned.append("--disable-update-check")
+
+    return cleaned, save_dir, save_name, managed_tmp
+
+
+def set_retry_args(args: list[str]) -> list[str]:
+    """429 kurtarma icin --thread-count 1 ve --download-retry-count 15 uygular."""
+    out: list[str] = []
+    i = 0
+    while i < len(args):
+        tok = args[i]
+        if tok in ("-mt", "--concurrent-download"):
+            i += 1
+            continue
+        if tok == "--thread-count" and i + 1 < len(args):
+            out.extend(["--thread-count", RETRY_THREADS])
+            i += 2
+            continue
+        if tok == "--download-retry-count" and i + 1 < len(args):
+            out.extend(["--download-retry-count", RETRY_COUNT_429])
+            i += 2
+            continue
+        out.append(tok)
+        i += 1
+    if "--thread-count" not in out:
+        out.extend(["--thread-count", RETRY_THREADS])
+    if "--download-retry-count" not in out:
+        out.extend(["--download-retry-count", RETRY_COUNT_429])
+    return out
+
+
+def acquire_download_lock():
+    """flock(2) tabanli tekil indirme kilidi. Ikinci indirme sirada bekler."""
+    os.makedirs(os.path.dirname(LOCK_FILE), exist_ok=True)
+    lock_fh = open(LOCK_FILE, "a+", encoding="utf-8")
+    try:
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        print("\n[KUYRUK] Önceki indirme bitene kadar sırada bekleniyor...", flush=True)
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+        print("[KUYRUK] Sıra geldi, indirme başlıyor.\n", flush=True)
+    return lock_fh
+
+
+def release_download_lock(lock_fh) -> None:
+    try:
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+    except OSError:
+        pass
+    try:
+        lock_fh.close()
+    except OSError:
+        pass
+
+
+def snapshot_files(directory: str) -> dict[str, tuple[int, float]]:
+    snap: dict[str, tuple[int, float]] = {}
+    if not directory or not os.path.isdir(directory):
+        return snap
+    for root, dirs, files in os.walk(directory):
+        for fn in files:
+            p = os.path.join(root, fn)
+            try:
+                st = os.stat(p)
+                snap[p] = (st.st_size, st.st_mtime)
+            except OSError:
+                pass
+    return snap
+
+
+def find_new_media_files(directory: str, before: dict[str, tuple[int, float]], managed_tmp: str = "") -> list[str]:
+    media_exts = {".mp4", ".mkv", ".ts", ".m2ts", ".flv", ".webm", ".mov", ".m4a", ".mp3", ".aac", ".opus", ".wav"}
+    found: list[tuple[float, str]] = []
+    if not directory or not os.path.isdir(directory):
+        return []
+    tmp_abs = os.path.abspath(managed_tmp) + os.sep if managed_tmp else ""
+    for root, _dirs, files in os.walk(directory):
+        root_abs = os.path.abspath(root) + os.sep
+        if tmp_abs and root_abs.startswith(tmp_abs):
+            continue
+        for fn in files:
+            p = os.path.join(root, fn)
+            ext = os.path.splitext(fn)[1].lower()
+            try:
+                st = os.stat(p)
+            except OSError:
+                continue
+            old = before.get(p)
+            if ext in media_exts and (old is None or old[0] != st.st_size or old[1] != st.st_mtime):
+                found.append((st.st_mtime, p))
+    found.sort(reverse=True)
+    return [p for _m, p in found]
+
+
+def human_size(num: int) -> str:
+    size = float(num)
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if size < 1024.0 or unit == "TB":
+            return f"{size:.1f} {unit}" if unit != "B" else f"{int(size)} B"
+        size /= 1024.0
+    return f"{num} B"
+
+
+def stream_download(args: list[str]) -> tuple[int, str]:
+    """N_m3u8DL-RE'yi dogrudan (shell'siz) calistirir, ciktiyi canli akitir."""
+    proc = subprocess.Popen(
+        [NM3U8DL_BIN, *args],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        stdin=subprocess.DEVNULL,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        bufsize=1,
+    )
+    chunks: list[str] = []
+    assert proc.stdout is not None
+    for line in proc.stdout:
+        sys.stdout.write(line)
+        sys.stdout.flush()
+        chunks.append(line)
+    proc.wait()
+    return proc.returncode, "".join(chunks)
+
+
+def classify_output(output: str, rc: int) -> tuple[bool, bool, bool]:
+    low = output.lower()
+    has_done = re.search(r"\bDone\b", output) is not None
+    has_429 = bool(re.search(r"(?<!\d)429(?!\d)", output)) or "too many requests" in low
+    has_failed = "failed" in low
+    # Basarili sayma: rc==0 ve Done var ya da hata sinyali yok.
+    success = (rc == 0) and not ((has_429 or has_failed) and not has_done)
+    return success, has_429, has_failed
+
+
+def cleanup_tmp_dir(managed_tmp: str) -> None:
+    try:
+        if managed_tmp and os.path.isdir(managed_tmp):
+            shutil.rmtree(managed_tmp)
+            print(f"[TEMİZLİK] Geçici klasör silindi: {managed_tmp}")
+    except OSError as exc:
+        print(f"[UYARI] Geçici klasör silinemedi ({managed_tmp}): {exc}")
+
+
+def run_interactive(uri: str) -> int:
+    os.environ.setdefault("TERM", "xterm-256color")
+    print("=" * 74)
+    print("  Cat-Catch -> N_m3u8DL-RE (Linux Protokol Yöneticisi)")
+    print(f"  N_m3u8DL-RE : {NM3U8DL_BIN}")
+    print(f"  Kayıt yeri  : {DEFAULT_SAVE_DIR}")
+    print("=" * 74)
+
+    if not os.path.isfile(NM3U8DL_BIN) or not os.access(NM3U8DL_BIN, os.X_OK):
+        msg = f"\n[HATA] N_m3u8DL-RE bulunamadı veya çalıştırılabilir değil: {NM3U8DL_BIN}"
+        print(msg)
+        log_line(f"ERROR: {msg.strip()}")
+        pause_for_user()
+        return 1
+
+    try:
+        args, save_dir, save_name, managed_tmp = parse_uri_to_args(uri)
+    except Exception as exc:
+        msg = f"\n[HATA] Bağlantı ayrıştırılamadı: {exc}"
+        print(msg)
+        log_line(f"Parse error: {exc}")
+        pause_for_user()
+        return 1
+
+    lock_fh = acquire_download_lock()
+    try:
+        current_args = args
+        attempt = 1
+        before = snapshot_files(save_dir)
+
+        while True:
+            print(f"\n[Deneme #{attempt}] Komut:")
+            print("  N_m3u8DL-RE " + " ".join(shlex.quote(a) for a in redact_args(current_args)))
+            print(f"[Geçici klasör] {managed_tmp} (başarısız denemede korunur)")
+            print("-" * 74)
+            log_line("Running: " + " ".join(redact_args(current_args)))
+
+            rc, output = stream_download(current_args)
+            success, has_429, has_failed = classify_output(output, rc)
+
+            print("-" * 74)
+            print(f"Çıkış kodu: {rc}")
+
+            if success:
+                cleanup_tmp_dir(managed_tmp)
+                new_files = find_new_media_files(save_dir, before, managed_tmp)
+                print("\n" + "=" * 74)
+                print("  [BAŞARILI] İndirme tamamlandı (Done).")
+                if new_files:
+                    print("  Kaydedilen dosya(lar):")
+                    for f in new_files:
+                        try:
+                            sz = os.path.getsize(f)
+                            print(f"    - {f}  ({human_size(sz)})")
+                        except OSError:
+                            print(f"    - {f}")
+                else:
+                    print(f"  Kayıt klasörü: {save_dir}")
+                    if save_name:
+                        print(f"  Beklenen ad  : {save_name}*")
+                print("=" * 74)
+                log_line("SUCCESS: " + ("; ".join(new_files) if new_files else save_dir))
+                pause_for_user("\nKapatmak için [Enter] tuşuna basın...")
+                return 0
+
+            # 429 / Failed / sifir disi cikis -> otomatik kurtarma
+            reason = "429 hız sınırı" if has_429 else ("Failed çıktısı" if has_failed else f"çıkış kodu {rc}")
+            log_line(f"FAILED attempt {attempt}: rc={rc}, reason={reason}")
+            print(f"\n[UYARI] İndirme başarısız ({reason}). Geçici veriler korunuyor: {managed_tmp}")
+
+            if attempt >= MAX_RECOVERY_ATTEMPTS:
+                print(f"\n[HATA] {MAX_RECOVERY_ATTEMPTS} denemeden sonra indirme tamamlanamadı.")
+                print(f"Kaldığı yerden tekrar denemek için aynı bağlantıya yeniden tıklayabilirsiniz.")
+                print(f"Kayıt klasörü : {save_dir}")
+                print(f"Geçici klasör : {managed_tmp}")
+                log_line(f"FAILED after {attempt} attempts (rc={rc}, reason={reason})")
+                pause_for_user("\nKapatmak için [Enter] tuşuna basın...")
+                return rc if rc != 0 else 1
+
+            print(f"[KURTARMA] {RETRY_WAIT_SECONDS} saniye beklenip --thread-count {RETRY_THREADS} "
+                  f"--download-retry-count {RETRY_COUNT_429} ile kaldığı yerden denenecek...")
+            for sec in range(RETRY_WAIT_SECONDS, 0, -1):
+                sys.stdout.write(f"\r  {sec:2d} sn...")
+                sys.stdout.flush()
+                time.sleep(1)
+            sys.stdout.write("\r  Devam ediliyor!   \n")
+            sys.stdout.flush()
+
+            current_args = set_retry_args(current_args)
+            attempt += 1
+    finally:
+        release_download_lock(lock_fh)
+
+
+def launch_in_terminal(uri: str) -> int:
+    b64 = base64.urlsafe_b64encode(uri.encode("utf-8")).decode("ascii")
+    script_path = os.path.abspath(__file__)
+    term = shutil.which("velocitty") or shutil.which("x-terminal-emulator")
+    if not term:
+        log_line("ERROR: terminal emulator not found")
+        print("[HATA] Terminal emülatörü bulunamadı.")
+        return 1
+
+    if os.path.basename(term) == "velocitty":
+        cmd = [
+            term, "--new-window", "-T", "Cat-Catch -> N_m3u8DL-RE",
+            "-e", script_path, "--in-terminal", "--payload-b64", b64,
+        ]
+    else:
+        cmd = [term, "-e", script_path, "--in-terminal", "--payload-b64", b64]
+
+    log_line(f"Spawning terminal: {cmd[0]}")
+    try:
+        subprocess.Popen(cmd, start_new_session=True, stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except OSError as exc:
+        log_line(f"ERROR spawning terminal: {exc}")
+        print(f"[HATA] Terminal başlatılamadı: {exc}")
+        return 1
+    return 0
+
+
+def main() -> int:
+    argv = sys.argv[1:]
+    if not argv:
+        print("Kullanım: m3u8dl-handler <m3u8dl://...>")
+        return 1
+
+    if argv[0] == "--dry-run" and len(argv) >= 2:
+        args, save_dir, save_name, managed_tmp = parse_uri_to_args(argv[1], prepare=False)
+        print(json.dumps({
+            "args": args,
+            "save_dir": save_dir,
+            "save_name": save_name,
+            "managed_tmp": managed_tmp,
+        }, ensure_ascii=False, indent=2))
+        return 0
+
+    in_terminal = False
+    uri = None
+    i = 0
+    while i < len(argv):
+        if argv[i] == "--in-terminal":
+            in_terminal = True
+            i += 1
+        elif argv[i] == "--payload-b64" and i + 1 < len(argv):
+            uri = base64.urlsafe_b64decode(argv[i + 1].encode("ascii")).decode("utf-8")
+            i += 2
+        else:
+            uri = argv[i]
+            i += 1
+
+    if not uri:
+        return 1
+
+    if not in_terminal and not sys.stdout.isatty():
+        return launch_in_terminal(uri)
+
+    return run_interactive(uri)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
