@@ -150,6 +150,10 @@ def main() -> int:
             self.open_btn.connect("clicked", lambda *_: self.open_folder())
             actions.append(self.open_btn)
 
+            self.help_btn = Gtk.Button(label="Yardım")
+            self.help_btn.connect("clicked", self.show_help)
+            actions.append(self.help_btn)
+
             self.status = Gtk.Label(label="Hazır.")
             self.status.set_xalign(0.0)
             self.status.set_wrap(True)
@@ -314,6 +318,58 @@ def main() -> int:
                 subprocess.Popen(["xdg-open", folder], start_new_session=True)
             except OSError as exc:
                 self.set_status(f"Klasör açılamadı: {exc}")
+
+        def show_help(self, *_):
+            help_text = (
+                "NASIL KULLANILIR?\n\n"
+                "1) Tarayıcıda Cat-Catch ile videoyu yakalayın.\n"
+                "2) Cat-Catch'teki m3u8dl / N_m3u8DL-RE butonuna tıklayın.\n"
+                "   Bu pencere otomatik açılır ve indirme kendiliğinden başlar.\n\n"
+                "Alternatif kullanım:\n"
+                "• Uygulama menüsünden 'M3U8DL İndirici'yi açın.\n"
+                "• m3u8dl://... veya https://... bağlantısını yapıştırın.\n"
+                "• 'İndir' düğmesine basın.\n\n"
+                "İndirme bitince:\n"
+                "• Durum satırında kaydedilen dosyanın yolu ve boyutu görünür.\n"
+                "• 'Klasörü Aç' ile dosyanın bulunduğu klasörü açabilirsiniz.\n\n"
+                "Önemli notlar:\n"
+                "• İkinci bir indirme başlatırsanız 'sırada bekleniyor' mesajı çıkar;\n"
+                "  ilk indirme bitince otomatik olarak başlar.\n"
+                "• 429 / Failed hatasında 20 saniye beklenip tekrar denenir;\n"
+                "  geçici veriler korunur, indirme kaldığı yerden devam eder.\n"
+                "• İndirilen dosyalar: ~/İndirilenler/m3u8dl\n"
+                "• Günlük dosyası: ~/.cache/m3u8dl-handler.log\n"
+                "• İptal ederseniz geçici veriler kalır; aynı bağlantıyı tekrar\n"
+                "  başlattığınızda indirme kaldığı yerden devam eder.\n\n"
+                "Ayrıntılı anlatım: ~/.local/share/doc/m3u8dl-linux/KULLANIM.md"
+            )
+            win = Gtk.Window(title="Nasıl Kullanılır?", transient_for=self, modal=True)
+            win.set_default_size(620, 520)
+            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+            box.set_margin_top(16)
+            box.set_margin_bottom(16)
+            box.set_margin_start(18)
+            box.set_margin_end(18)
+            win.set_child(box)
+
+            label = Gtk.Label(label=help_text)
+            label.set_xalign(0.0)
+            label.set_yalign(0.0)
+            label.set_wrap(True)
+            label.set_selectable(True)
+
+            scroller = Gtk.ScrolledWindow()
+            scroller.set_vexpand(True)
+            scroller.set_hexpand(True)
+            scroller.set_child(label)
+            box.append(scroller)
+
+            close_btn = Gtk.Button(label="Kapat")
+            close_btn.add_css_class("suggested-action")
+            close_btn.set_halign(Gtk.Align.END)
+            close_btn.connect("clicked", lambda *_: win.close())
+            box.append(close_btn)
+            win.present()
 
         def on_close(self, *_):
             if self.proc and self.proc.poll() is None:

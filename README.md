@@ -14,6 +14,16 @@ Cat-Catch tarayıcı eklentisinin ürettiği `m3u8dl://` bağlantılarını kar�
 - **Otomatik ikili tespiti:** `N_m3u8DL-RE` ve `ffmpeg` PATH ve bilinen yollardan otomatik bulunur.
 - **Dosya raporu:** Başarıda kaydedilen dosyanın tam yolu ve boyutu gösterilir.
 
+## Hızlı Kullanım (Unutursan Buraya Bak)
+
+1. Tarayıcıda **Cat-Catch** ile videoyu yakala.
+2. **m3u8dl / N_m3u8DL-RE** butonuna bas.
+3. Açılan **M3U8DL İndirici** penceresinde indirme otomatik başlar.
+4. Bitince dosyanın yolu ve boyutu görünür; **Klasörü Aç** ile açabilirsin.
+
+Uygulama içindeki **Yardım** düğmesi de aynı adımları gösterir.
+Ayrıntılı anlatım, sık sorulan durumlar ve sorun giderme: **[KULLANIM.md](KULLANIM.md)**
+
 ## Ekran Görüntüsü
 
 ![M3U8DL İndirici](docs/screenshot.png)

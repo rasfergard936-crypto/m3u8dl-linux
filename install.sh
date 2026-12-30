@@ -6,6 +6,7 @@ SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 BIN_DIR="$HOME/.local/bin"
 APP_DIR="$HOME/.local/share/applications"
 ICON_DIR="$HOME/.local/share/icons/hicolor/scalable/apps"
+DOC_DIR="$HOME/.local/share/doc/m3u8dl-linux"
 
 backup_if_exists() {
     local target="$1"
@@ -20,6 +21,7 @@ if [ "${1:-}" = "--uninstall" ] || [ "${1:-}" = "-u" ]; then
     rm -f "$BIN_DIR/m3u8dl-handler" "$BIN_DIR/m3u8dl-gui"
     rm -f "$APP_DIR/m3u8dl-handler.desktop" "$APP_DIR/m3u8dl-gui.desktop"
     rm -f "$ICON_DIR/m3u8dl-gui.svg"
+    rm -rf "$DOC_DIR"
     command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$APP_DIR" >/dev/null 2>&1 || true
     echo "Kaldırıldı. İndirilen dosyalar ve ~/.cache altındaki veriler korunmuştur."
     exit 0
@@ -44,7 +46,7 @@ if ! python3 -c "import gi; gi.require_version('Gtk', '4.0')" >/dev/null 2>&1; t
     echo "  Arch          : sudo pacman -S python-gobject gtk4"
 fi
 
-mkdir -p "$BIN_DIR" "$APP_DIR" "$ICON_DIR"
+mkdir -p "$BIN_DIR" "$APP_DIR" "$ICON_DIR" "$DOC_DIR"
 
 backup_if_exists "$BIN_DIR/m3u8dl-handler"
 backup_if_exists "$BIN_DIR/m3u8dl-gui"
@@ -54,6 +56,7 @@ backup_if_exists "$APP_DIR/m3u8dl-gui.desktop"
 install -m 755 "$SCRIPT_DIR/m3u8dl-handler" "$BIN_DIR/m3u8dl-handler"
 install -m 755 "$SCRIPT_DIR/m3u8dl-gui" "$BIN_DIR/m3u8dl-gui"
 install -m 644 "$SCRIPT_DIR/m3u8dl-gui.svg" "$ICON_DIR/m3u8dl-gui.svg"
+install -m 644 "$SCRIPT_DIR/KULLANIM.md" "$DOC_DIR/KULLANIM.md"
 
 cat > "$APP_DIR/m3u8dl-gui.desktop" <<DESKTOP
 [Desktop Entry]
